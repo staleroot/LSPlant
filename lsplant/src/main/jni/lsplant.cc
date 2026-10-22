@@ -23,6 +23,16 @@
 #include "dex_builder.h"
 #include "utils/jni_helper.hpp"
 
+#ifdef FKIAB_DEBUG
+void flog(const char *fmt, ...);
+extern bool g_vlog;
+#define vlog(...) do { if (g_vlog) flog(__VA_ARGS__); } while (0)
+#else
+// FKIAB_DEBUG off: tracing call sites compile out (util.h release contract).
+extern bool g_vlog;
+#define vlog(...) ((void)0)
+#endif
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-pragmas"
 #pragma ide diagnostic ignored "ConstantConditionsOC"
@@ -256,53 +266,33 @@ bool InitNative(JNIEnv *env, const HookHandler &handler) {
         return false;
     }
     UpdateTrampoline(ArtMethod::GetEntryPointOffset());
+    // GgPlant lite init: DoHook mutates ArtMethod entry points and MUST run
+    // under thread suspension + a GC critical section, otherwise it races JIT
+    // threads (null deref in jit-cache). These three Inits only resolve libart
+    // symbols via xdl_sym -- no native trampolines -- so they are not flagged
+    // by runtime-integrity scanners. If any fails, DoHook is unsafe, so fail
+    // Init (caller must not hook).
     if (!Thread::Init(handler)) {
-        LOGE("Failed to init thread");
+        LOGE("GgPlant bdp Thread::Init FAILED");
         return false;
     }
-    if (!ClassLinker::Init(handler)) {
-        LOGE("Failed to init class linker");
-        return false;
-    }
-    if (!Class::Init(handler)) {
-        LOGE("Failed to init mirror class");
-        return false;
-    }
+    LOGE("GgPlant bdp Thread::Init ok");
     if (!ScopedSuspendAll::Init(handler)) {
-        LOGE("Failed to init scoped suspend all");
+        LOGE("GgPlant bdp ScopedSuspendAll::Init FAILED");
         return false;
     }
+    LOGE("GgPlant bdp ScopedSuspendAll::Init ok");
     if (!ScopedGCCriticalSection::Init(handler)) {
-        LOGE("Failed to init scoped gc critical section");
+        LOGE("GgPlant bdp ScopedGCCriticalSection::Init FAILED");
         return false;
     }
-    if (!JitCodeCache::Init(handler)) {
-        LOGE("Failed to init jit code cache");
-        return false;
-    }
-    if (!DexFile::Init(env, handler)) {
-        LOGE("Failed to init dex file");
-        return false;
-    }
-    if (!Instrumentation::Init(env, handler)) {
-        LOGE("Failed to init instrumentation");
-        return false;
-    }
-    if (!JniIdManager::Init(env, handler)) {
-        LOGE("Failed to init jni id manager");
-        return false;
-    }
-    if (!Runtime::Init(handler)) {
-        LOGE("Failed to init runtime");
-        return false;
-    }
-
-    // This should always be the last one
-    if (IsJavaDebuggable(env)) {
-        // Make the runtime non-debuggable as a workaround
-        // when ShouldUseInterpreterEntrypoint inlined
-        Runtime::Current()->SetJavaDebuggable(Runtime::RuntimeDebugState::kNonJavaDebuggable);
-    }
+    LOGE("GgPlant bdp ScopedGCCriticalSection::Init ok");
+    // Lite init: ClassLinker/Class/JitCodeCache/Instrumentation Dobby hooks
+    // are skipped -- some integrity checkers kill the process on those
+    // trampolines -- and GarbageCollectCache no longer exists in Android 16
+    // libart, so JitCodeCache::Init fails regardless. DoHook relies on
+    // ScopedSuspendAll + ScopedGCCriticalSection for atomicity instead.
+    LOGE("GgPlant bdp LITE init complete");
     return true;
 }
 
@@ -371,10 +361,11 @@ std::tuple<jclass, jfieldID, jmethodID, jmethodID> BuildDex(JNIEnv *env, jobject
         return {nullptr, nullptr, nullptr, nullptr};
     }
 
-    DexBuilder dex_file;
-
     auto parameter_types = std::vector<TypeDescriptor>();
     parameter_types.reserve(shorty.size() - 1);
+
+    DexBuilder dex_file;
+
     auto return_type =
         shorty[0] == 'L' ? TypeDescriptor::Object : TypeDescriptor::FromDescriptor(shorty[0]);
     if (!is_static) parameter_types.push_back(TypeDescriptor::Object);  // this object
@@ -447,11 +438,15 @@ std::tuple<jclass, jfieldID, jmethodID, jmethodID> BuildDex(JNIEnv *env, jobject
     auto *backup_method = backup_builder.Encode();
 
     slicer::MemView image{dex_file.CreateImage()};
+    LOGE("GgPlant bdp BD1: image created size=%zu shorty=%.*s static=%d", image.size(),
+         (int)shorty.size(), shorty.data(), (int)is_static);
 
     jclass target_class = nullptr;
 
     ScopedLocalRef<jobject> java_dex_file{nullptr};
 
+    LOGE("GgPlant bdp BD2: before dex open, have_init_cl=%d init=%d",
+         (int)(bool)dex_file_init_with_cl, (int)(bool)dex_file_init);
     if (auto dex_file_class = JNI_FindClass(env, "dalvik/system/DexFile"); dex_file_init_with_cl) {
         java_dex_file = JNI_NewObject(
             env, dex_file_class, dex_file_init_with_cl,
@@ -479,15 +474,21 @@ std::tuple<jclass, jfieldID, jmethodID, jmethodID> BuildDex(JNIEnv *env, jobject
         }
     }
 
+    LOGE("GgPlant bdp BD3: java_dex_file=%p, loading class %s", (void *)java_dex_file.get(),
+         generated_class_name.data());
     if (auto path_class_loader = JNI_FindClass(env, "dalvik/system/PathClassLoader");
         java_dex_file) {
         auto my_cl = JNI_NewObject(env, path_class_loader, path_class_loader_init,
                                    JNI_NewStringUTF(env, ""), class_loader);
+        LOGE("GgPlant bdp BD4: my_cl=%p, calling load_class", (void *)my_cl);
         target_class =
             JNI_Cast<jclass>(
                 JNI_CallObjectMethod(env, java_dex_file, load_class,
                                      JNI_NewStringUTF(env, generated_class_name.data()), my_cl))
                 .release();
+        LOGE("GgPlant bdp BD5: load_class -> %p", (void *)target_class);
+    } else {
+        LOGE("GgPlant bdp BD4b: skipped load (dex_file=%d)", (int)(bool)java_dex_file);
     }
 
     if (target_class) {
@@ -567,34 +568,37 @@ void *GenerateTrampolineFor(art::ArtMethod *hook) {
 }
 
 bool DoHook(ArtMethod *target, ArtMethod *hook, ArtMethod *backup) {
+    LOGE("GgPlant bdp DoHook enter target=%p hook=%p backup=%p", target, hook, backup);
     ScopedGCCriticalSection section(art::Thread::Current(), art::gc::kGcCauseDebugger,
                                     art::gc::kCollectorTypeDebugger);
+    LOGE("GgPlant bdp DoHook gc-section ok");
     ScopedSuspendAll suspend("LSPlant Hook", false);
-    LOGV("Hooking: target = %s(%p), hook = %s(%p), backup = %s(%p)", target->PrettyMethod().c_str(),
-         target, hook->PrettyMethod().c_str(), hook, backup->PrettyMethod().c_str(), backup);
+    LOGE("GgPlant bdp DoHook suspend-all ok");
 
     if (auto *entrypoint = GenerateTrampolineFor(hook); !entrypoint) {
         LOGE("Failed to generate trampoline");
         return false;
         // NOLINTNEXTLINE
     } else {
-        LOGV("Generated trampoline %p", entrypoint);
+        LOGE("GgPlant bdp DoHook trampoline=%p", entrypoint);
 
         target->SetNonCompilable();
         hook->SetNonCompilable();
+        LOGE("GgPlant bdp DoHook setNonCompilable ok");
 
         // copy after setNonCompilable
         backup->CopyFrom(target);
+        LOGE("GgPlant bdp DoHook copyFrom ok");
 
         target->ClearFastInterpretFlag();
+        LOGE("GgPlant bdp DoHook clearFast ok");
 
         target->SetEntryPoint(entrypoint);
+        LOGE("GgPlant bdp DoHook setEntryPoint ok");
 
         if (!backup->IsStatic()) backup->SetPrivate();
 
-        LOGV("Done hook: target(%p:0x%x) -> %p; backup(%p:0x%x) -> %p; hook(%p:0x%x) -> %p", target,
-             target->GetAccessFlags(), target->GetEntryPoint(), backup, backup->GetAccessFlags(),
-             backup->GetEntryPoint(), hook, hook->GetAccessFlags(), hook->GetEntryPoint());
+        LOGE("GgPlant bdp DoHook DONE target=%p backup=%p hook=%p", target, backup, hook);
 
         return true;
     }
@@ -688,6 +692,7 @@ using ::lsplant::IsHooked;
 
 [[maybe_unused]] jobject Hook(JNIEnv *env, jobject target_method, jobject hooker_object,
                               jobject callback_method) {
+    vlog("lsplant::Hook enter target=%p hooker=%p cb=%p\n", target_method, hooker_object, callback_method);
     if (!target_method || !JNI_IsInstanceOf(env, target_method, executable)) {
         LOGE("target method is not an executable");
         return nullptr;
@@ -696,6 +701,7 @@ using ::lsplant::IsHooked;
         LOGE("callback method is not an executable");
         return nullptr;
     }
+    vlog("lsplant::Hook is-instanceof ok\n");
 
     jmethodID hook_method = nullptr;
     jmethodID backup_method = nullptr;
@@ -728,17 +734,27 @@ using ::lsplant::IsHooked;
         auto callback_class_name =
             JNI_Cast<jstring>(JNI_CallObjectMethod(env, callback_class, class_get_name));
         JUTFString class_name(callback_class_name);
+        LOGE("GgPlant bdp names ok target=%s cb=%s", target_method_name.get(), class_name.get());
         if (!JNI_IsInstanceOf(env, hooker_object, callback_class)) {
             LOGE("callback_method is not a method of hooker_object");
             return nullptr;
         }
+        LOGE("GgPlant bdp BuildDex begin");
+        std::string shorty_str;
+        if (__builtin_expect(is_proxy, 0)) {
+            shorty_str = GetProxyMethodShorty(env, target_method);
+        } else {
+            const char *raw = ArtMethod::GetMethodShorty(env, target_method);
+            shorty_str = raw ? raw : "";
+        }
         std::tie(built_class, hooker_field, hook_method, backup_method) = WrapScope(
             env,
             BuildDex(env, callback_class_loader,
-                     __builtin_expect(is_proxy, 0) ? GetProxyMethodShorty(env, target_method)
-                                                   : ArtMethod::GetMethodShorty(env, target_method),
+                     std::string_view{shorty_str},
                      is_static, target->IsConstructor() ? "constructor" : target_method_name.get(),
                      class_name.get(), callback_method_name.get()));
+        LOGE("GgPlant bdp BuildDex done built_class=%p hooker_field=%p hook=%p backup=%p",
+             (void *)built_class.get(), (void *)hooker_field, (void *)hook_method, (void *)backup_method);
         if (!built_class || !hooker_field || !hook_method || !backup_method) {
             LOGE("Failed to generate hooker");
             return nullptr;
@@ -747,15 +763,20 @@ using ::lsplant::IsHooked;
 
     auto reflected_hook = JNI_ToReflectedMethod(env, built_class, hook_method, is_static);
     auto reflected_backup = JNI_ToReflectedMethod(env, built_class, backup_method, is_static);
+    LOGE("GgPlant bdp reflected hook=%p backup=%p", (void *)reflected_hook.get(), (void *)reflected_backup.get());
 
     JNI_CallVoidMethod(env, reflected_backup, set_accessible, JNI_TRUE);
+    LOGE("GgPlant bdp setAccessible done");
 
     auto *hook = ArtMethod::FromReflectedMethod(env, reflected_hook);
     auto *backup = ArtMethod::FromReflectedMethod(env, reflected_backup);
+    LOGE("GgPlant bdp ArtMethod hook=%p backup=%p", (void *)hook, (void *)backup);
 
     JNI_SetStaticObjectField(env, built_class, hooker_field, hooker_object);
+    LOGE("GgPlant bdp SetStaticObjectField done, calling DoHook");
 
     if (DoHook(target, hook, backup)) {
+        LOGE("GgPlant bdp DoHook ok");
         std::apply(
             [backup_method, target_method_id = env->FromReflectedMethod(target_method)](auto... v) {
                 ((*v == target_method_id &&

@@ -191,6 +191,7 @@ inline static bool HookSym(const HookHandler &handler, T &arg) {
 template <HookerType T, HookerType... Args>
 inline static bool HookSyms(const HookHandler &handle, T &first, Args &...rest) {
     if (!(HookSym(handle, first) || ... || HookSym(handle, rest))) {
+#ifndef LOG_DISABLED
         __android_log_print(ANDROID_LOG_ERROR,
 #ifdef LOG_TAG
                             LOG_TAG,
@@ -199,6 +200,7 @@ inline static bool HookSyms(const HookHandler &handle, T &first, Args &...rest) 
 #endif
                             "Hook Fails: %*s", static_cast<int>(first.sym.size()),
                             first.sym.data());
+#endif
         return false;
     }
     return true;

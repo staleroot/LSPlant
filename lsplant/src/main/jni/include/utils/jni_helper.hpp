@@ -241,6 +241,7 @@ requires(std::is_function_v<Func>)
 
         ~finally() {
             if (auto exception = ClearException(env_)) {
+#ifndef LOG_DISABLED
                 __android_log_print(ANDROID_LOG_ERROR,
 #ifdef LOG_TAG
                                     LOG_TAG,
@@ -248,6 +249,7 @@ requires(std::is_function_v<Func>)
                                     "JNIHelper",
 #endif
                                     "%s", JUTFString(env_, exception.get()).get());
+#endif
             }
         }
 
